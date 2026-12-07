@@ -1,7 +1,7 @@
 const express = require('express');
 const path = require('path');
-const { BOOKING_URL, BASE_URL } = require('./config');
-const { secretMatches, validSignature, escapeHtml, rateLimit } = require('./security');
+const { BOOKING_URL } = require('./config');
+const { secretMatches, validSignature, rateLimit } = require('./security');
 const { registerInfoRoutes } = require('./infoRoutes');
 
 const app = express();
@@ -10,13 +10,13 @@ app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('Referrer-Policy', 'no-referrer');
-  if (/^\/(admin|stats|broadcast|setup|info-admin|cancel)/.test(req.path)) res.set('Cache-Control', 'no-store');
+  if (/^\/(admin|messenger-status|stats|broadcast|setup|info-admin|cancel)/.test(req.path)) res.set('Cache-Control', 'no-store');
   next();
 });
 app.use(express.json({ limit: '64kb', verify: (req, res, buffer) => { req.rawBody = buffer; } }));
 app.use(express.urlencoded({ extended: false, limit: '16kb' }));
 const adminLimit = rateLimit();
-app.use(['/stats', '/broadcast', '/setup', '/info-admin', '/info-admin-save', '/cancel-booking'], adminLimit);
+app.use(['/setup', '/messenger-status'], adminLimit);
 
 const TOKEN = process.env.TOKEN || '';
 const VERIFY = process.env.VERIFY_TOKEN || '';
@@ -25,51 +25,20 @@ const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
 const APP_SECRET = process.env.APP_SECRET || '';
 const GRAPH_API_VERSION = process.env.GRAPH_API_VERSION || 'v25.0';
 
-const SHEET_ID =
-  process.env.SHEET_ID || '1-Dqv0Jj9BCKMZc2RXaT6VC0_xwiAmz9gje3vpMKf2Yo';
-const SUBSCRIBERS_SHEET = process.env.SUBSCRIBERS_SHEET || 'Sheet1';
-const BOOKINGS_SHEET = process.env.BOOKINGS_SHEET || 'Sheet2';
-const CREDENTIALS_PATH =
-  process.env.GOOGLE_APPLICATION_CREDENTIALS || '/etc/secrets/credentials.json';
-
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_URL = GEMINI_API_KEY
   ? `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`
   : '';
 
-const SMTP_HOST = process.env.SMTP_HOST || '';
-const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
-const SMTP_USER = process.env.SMTP_USER || '';
-const SMTP_PASS = process.env.SMTP_PASS || '';
-const SMTP_FROM = process.env.SMTP_FROM || SMTP_USER;
-
-// SMTP Timeout тохиргоог энд нэмж өгөв
-const mailer =
-  SMTP_HOST && SMTP_USER && SMTP_PASS
-    ? require('nodemailer').createTransport({
-        host: SMTP_HOST,
-        port: SMTP_PORT,
-        secure: SMTP_PORT === 465,
-        auth: {
-          user: SMTP_USER,
-          pass: SMTP_PASS,
-        },
-        connectionTimeout: 10000, // 10 секунд
-        greetingTimeout: 10000,
-        socketTimeout: 15000,
-      })
-    : null;
-
 const conversations = new Map();
 const processedEvents = new Map();
 const senderTasks = new Map();
-let subscribers = new Set();
 
 const SYSTEM_PROMPT = `Та Soyol Spa Salon-ын AI туслах юм. Зөвхөн Монгол хэлээр хариулна. Хариулт богино, ойлгомжтой, 2-4 өгүүлбэртэй байна. Emoji бүү ашигла.
 
 Салоны тухай асуултад зөвхөн доорх мэдээлэлд тулгуурлан хариул.
 Хэрэв хэрэглэгч цаг захиалахыг хүсвэл энэ холбоосыг өг: ${BOOKING_URL}
-Хэрэв хэрэглэгч захиалга цуцлахыг хүсвэл BoringWork баталгаажуулах и-мэйл дэх захиалга удирдах холбоосыг ашиглахыг зөвлө. Хуучин захиалгад: ${BASE_URL}/cancel
+Хэрэв хэрэглэгч захиалга цуцлахыг хүсвэл BoringWork баталгаажуулах и-мэйл дэх захиалга удирдах холбоосыг ашиглахыг зөвлө.
 Цаг захиалах, цуцлах үйлдлийг чатаар хийсэн гэж хэзээ ч бүү хэл. Зөвхөн холбоосоор дамжуул.
 Хэрэв хэрэглэгч залгах эсвэл лавлахыг хүсвэл: 7059-9999, 9119-1215
 Хэрэв үнэ нь хүрээтэй бол доод үнийг хэлээд дэлгэрэнгүйг утсаар лавлахыг зөвлө.
@@ -483,190 +452,6 @@ const DETAIL_CAROUSELS = {
   ],
 };
 
-function getSheets() {
-  const { google } = require('googleapis');
-  const auth = new google.auth.GoogleAuth({
-    keyFile: CREDENTIALS_PATH,
-    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
-  });
-
-  return google.sheets({
-    version: 'v4',
-    auth,
-  });
-}
-
-async function ensureSheetExists(sheetTitle) {
-  const sheets = getSheets();
-  const meta = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID });
-
-  const titles = new Set(
-    (meta.data.sheets || [])
-      .map((s) => s.properties?.title)
-      .filter(Boolean)
-  );
-
-  if (!titles.has(sheetTitle)) {
-    await sheets.spreadsheets.batchUpdate({
-      spreadsheetId: SHEET_ID,
-      requestBody: {
-        requests: [{ addSheet: { properties: { title: sheetTitle } } }],
-      },
-    });
-  }
-}
-
-async function ensureSubscriberHeaders() {
-  const sheets = getSheets();
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId: SHEET_ID,
-    range: `${SUBSCRIBERS_SHEET}!A1:B1`,
-  });
-
-  const row = res.data.values?.[0] || [];
-  if (row.length === 0) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId: SHEET_ID,
-      range: `${SUBSCRIBERS_SHEET}!A1:B1`,
-      valueInputOption: 'RAW',
-      requestBody: {
-        values: [['subscriber_id', 'date_added']],
-      },
-    });
-  }
-}
-
-async function initializeSheets() {
-  await ensureSheetExists(SUBSCRIBERS_SHEET);
-  await ensureSubscriberHeaders();
-}
-
-async function loadSubscribers() {
-  try {
-    const sheets = getSheets();
-    const res = await sheets.spreadsheets.values.get({
-      spreadsheetId: SHEET_ID,
-      range: `${SUBSCRIBERS_SHEET}!A:A`,
-    });
-
-    const rows = res.data.values || [];
-    return new Set(
-      rows
-        .map((r) => (r[0] || '').trim())
-        .filter((v) => v && v !== 'subscriber_id')
-    );
-  } catch (e) {
-    console.error('Failed to load subscribers:', e.message);
-    return new Set();
-  }
-}
-
-async function addSubscriber(id) {
-  try {
-    const sheets = getSheets();
-    await sheets.spreadsheets.values.append({
-      spreadsheetId: SHEET_ID,
-      range: `${SUBSCRIBERS_SHEET}!A:B`,
-      valueInputOption: 'RAW',
-      requestBody: {
-        values: [[id, new Date().toISOString()]],
-      },
-    });
-  } catch (e) {
-    console.error('Failed to add subscriber:', e.message);
-  }
-}
-
-async function cancelBookingById(bookingId, verifier) {
-  const sheets = getSheets();
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId: SHEET_ID,
-    range: `${BOOKINGS_SHEET}!A:M`,
-  });
-
-  const rows = res.data.values || [];
-  let rowIndex = -1;
-  let email = '';
-  let customerName = '';
-
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    const rowBookingId = (row[0] || '').trim();
-    const rowPhone = (row[3] || '').trim();
-    const rowEmail = (row[4] || '').trim().toLowerCase();
-    const rowStatus = (row[10] || '').trim().toLowerCase();
-
-    if (
-      rowBookingId === bookingId &&
-      (rowPhone === verifier || rowEmail === String(verifier).trim().toLowerCase())
-    ) {
-      rowIndex = i + 1;
-      email = row[4] || '';
-      customerName = row[2] || '';
-      if (rowStatus === 'cancelled') {
-        return { alreadyCancelled: true };
-      }
-      break;
-    }
-  }
-
-  if (rowIndex === -1) return { notFound: true };
-
-  await sheets.spreadsheets.values.update({
-    spreadsheetId: SHEET_ID,
-    range: `${BOOKINGS_SHEET}!K${rowIndex}`,
-    valueInputOption: 'RAW',
-    requestBody: {
-      values: [['cancelled']],
-    },
-  });
-
-  return { ok: true, email, customerName };
-}
-
-async function sendCancellationEmail({ email, bookingId, customerName }) {
-  if (!mailer || !email) {
-    return { ok: false, reason: 'mailer_not_configured' };
-  }
-
-  try {
-    const html = `
-      <div style="font-family:Arial,sans-serif;line-height:1.6;color:#222">
-        <h2 style="margin-bottom:8px;">Soyol Spa Salon</h2>
-        <p>${escapeHtml(customerName || 'Хэрэглэгч')} таны захиалга цуцлагдлаа.</p>
-        <p><strong>Booking ID:</strong> ${escapeHtml(bookingId)}</p>
-        <p>Хэрэв алдаа гарсан бол 7059-9999, 9119-1215 дугаараар холбогдоно уу.</p>
-      </div>
-    `;
-
-    await mailer.sendMail({
-      from: SMTP_FROM,
-      to: email,
-      subject: `Soyol Spa Salon - Захиалга цуцлагдлаа (${bookingId})`,
-      html,
-    });
-
-    return { ok: true };
-  } catch (e) {
-    console.error('Cancellation email failed:', e.message);
-    return { ok: false, reason: e.message };
-  }
-}
-
-async function verifyMailer() {
-  if (!mailer) {
-    console.log('SMTP is not configured. Confirmation emails are disabled.');
-    return;
-  }
-
-  try {
-    await mailer.verify();
-    console.log('SMTP ready');
-  } catch (e) {
-    console.error('SMTP verify failed:', e.message);
-  }
-}
-
 async function askGemini(userId, userMessage) {
   if (!GEMINI_API_KEY || !GEMINI_URL) return null;
   const now = Date.now();
@@ -698,7 +483,7 @@ async function askGemini(userId, userMessage) {
 async function requestJson(url, options = {}) {
   const response = await fetch(url, { ...options, signal: AbortSignal.timeout(10000) });
   const data = await response.json();
-  if (!response.ok || data.error) throw new Error(`Upstream API failed (${response.status}, code ${data.error?.code || 'unknown'})`);
+  if (!response.ok || data.error) throw new Error(`Upstream API failed (${response.status}, code ${data.error?.code || 'unknown'}${data.error?.error_subcode ? ', subcode ' + data.error.error_subcode : ''})`);
   return data;
 }
 
@@ -713,21 +498,6 @@ async function sendMessage(recipientId, messageBody) {
 
 async function reply(id, text) {
   return sendMessage(id, { text });
-}
-
-async function broadcastToAll(message) {
-  const results = [];
-
-  for (const subId of subscribers) {
-    try {
-      const r = await sendMessage(subId, { text: message });
-      results.push({ id: subId, result: r });
-    } catch (e) {
-      results.push({ id: subId, error: e.message });
-    }
-  }
-
-  return results;
 }
 
 async function sendMainMenu(id) {
@@ -808,43 +578,43 @@ async function sendGenericBookingCarousel(id, items) {
   });
 }
 
+const MENU_ACTIONS = [
+  { type: 'postback', title: 'Үйлчилгээ', payload: 'SERVICE' },
+  { type: 'web_url', title: 'Цаг захиалах', url: BOOKING_URL, webview_height_ratio: 'full' },
+  { type: 'postback', title: 'Холбоо барих', payload: 'CONTACT' },
+];
+const profileUrl = `https://graph.facebook.com/${GRAPH_API_VERSION}/me/messenger_profile`;
+const graphHeaders = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` });
+
+async function getMessengerStatus() {
+  if (!TOKEN) throw new Error('Messenger TOKEN is not configured');
+  const page = await requestJson(`https://graph.facebook.com/${GRAPH_API_VERSION}/me?fields=id,name`, { headers: graphHeaders() });
+  if (PAGE_ID && page.id !== PAGE_ID) throw new Error('TOKEN belongs to a different Page than PAGE_ID');
+  const profile = await requestJson(profileUrl + '?fields=get_started,persistent_menu', { headers: graphHeaders() });
+  const data = Object.assign({}, ...(profile.data || []));
+  const menu = data.persistent_menu?.find((item) => item.locale === 'default');
+  return {
+    pageId: page.id,
+    pageName: page.name,
+    getStarted: data.get_started?.payload === 'GET_STARTED',
+    persistentMenu: !!menu && menu.composer_input_disabled === false && MENU_ACTIONS.every((expected, index) => {
+      const actual = menu.call_to_actions?.[index];
+      return actual?.type === expected.type && actual?.title === expected.title && (expected.url ? actual.url === expected.url : actual.payload === expected.payload);
+    }),
+    bookingUrl: BOOKING_URL,
+  };
+}
+
 async function setupMessengerProfile() {
   if (!TOKEN) throw new Error('Messenger TOKEN is not configured');
-  const body = {
-    get_started: {
-      payload: 'GET_STARTED',
-    },
-    persistent_menu: [
-      {
-        locale: 'default',
-        composer_input_disabled: false,
-        call_to_actions: [
-          {
-            type: 'postback',
-            title: 'Үйлчилгээ',
-            payload: 'SERVICE',
-          },
-          {
-            type: 'web_url',
-            title: 'Цаг захиалах',
-            url: BOOKING_URL,
-            webview_height_ratio: 'full',
-          },
-          {
-            type: 'postback',
-            title: 'Холбоо барих',
-            payload: 'CONTACT',
-          },
-        ],
-      },
-    ],
-  };
-
-  return requestJson(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messenger_profile`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
-    body: JSON.stringify(body),
-  });
+  // Check Page identity before changing its settings.
+  const page = await requestJson(`https://graph.facebook.com/${GRAPH_API_VERSION}/me?fields=id,name`, { headers: graphHeaders() });
+  if (PAGE_ID && page.id !== PAGE_ID) throw new Error('TOKEN belongs to a different Page than PAGE_ID');
+  await requestJson(profileUrl, { method: 'POST', headers: graphHeaders(), body: JSON.stringify({ get_started: { payload: 'GET_STARTED' } }) });
+  await requestJson(profileUrl, { method: 'POST', headers: graphHeaders(), body: JSON.stringify({ persistent_menu: [{ locale: 'default', composer_input_disabled: false, call_to_actions: MENU_ACTIONS }] }) });
+  const status = await getMessengerStatus();
+  if (!status.getStarted || !status.persistentMenu) throw new Error('Meta did not retain Get Started or the persistent menu. Check Page permissions and app mode, then retry.');
+  return { ok: true, ...status };
 }
 
 async function processEvent(event) {
@@ -854,19 +624,15 @@ async function processEvent(event) {
   if (typeof id !== 'string' || event.message?.is_echo || id === PAGE_ID || (!payload && !text && !event.message?.attachments)) return;
   if (PAGE_ID && event.recipient?.id !== PAGE_ID) return;
 
-  if (!subscribers.has(id)) {
-    subscribers.add(id);
-    await addSubscriber(id);
-  }
-
   if (payload === 'GET_STARTED' || payload === 'MAIN_MENU') return sendMainMenu(id);
   if (payload === 'SERVICE') return sendServiceCarousel(id);
   if (payload === 'CONTACT') return sendContactMenu(id);
   if (Object.hasOwn(DETAIL_CAROUSELS, payload)) return sendGenericBookingCarousel(id, DETAIL_CAROUSELS[payload]);
   if (!text) return sendMainMenu(id);
-  if (/цуц[а-яөүё]*|cancel/i.test(text)) return reply(id, `BoringWork-оос ирсэн баталгаажуулах и-мэйл дэх захиалга удирдах холбоосоор цуцална уу. Хуучин захиалгад: ${BASE_URL}/cancel. Лавлах: 7059-9999, 9119-1215.`);
+  if (/цуц[а-яөүё]*|cancel/i.test(text)) return reply(id, `BoringWork-оос ирсэн баталгаажуулах и-мэйл дэх захиалга удирдах холбоосоор цуцална уу.. Лавлах: 7059-9999, 9119-1215.`);
   if (/захиал|цаг\s*(авах|авъя|авя|авмаар|авий|байна|захиалах)|\bbook(?:ing)?\b/i.test(text)) return reply(id, `Цаг захиалах: ${BOOKING_URL}`);
-  if (/^(үйлчилгээ|service|menu|цэс)$/i.test(text)) return sendServiceCarousel(id);
+  if (/^(menu|цэс|эхлэх|start|get started)$/i.test(text)) return sendMainMenu(id);
+  if (/^(үйлчилгээ|service)$/i.test(text)) return sendServiceCarousel(id);
   if (/^(холбоо барих|contact|утас|хаяг)$/i.test(text)) return reply(id, 'Хаяг: 3, 4-р хороолол, Ачлал их дэлгүүрийн замын эсрэг талд Soyol Spa Salon. Утас: 7059-9999, 9119-1215. Даваа-Баасан 09:00-21:00, Бямба-Ням 10:00-21:00.');
   const answer = await askGemini(id, text);
   if (answer) return reply(id, answer);
@@ -935,390 +701,52 @@ app.all(['/booking-submit', '/booking-unavailable'], (req, res) => {
   res.status(410).json({ code: 'BOOKING_MOVED', error: 'Цаг захиалга BoringWork руу шилжсэн.', bookingUrl: BOOKING_URL });
 });
 
-registerInfoRoutes(app, ADMIN_SECRET);
+registerInfoRoutes(app);
 
 app.get('/logo.png', (req, res) => {
   res.sendFile(path.join(__dirname, 'logo.png'));
 });
 
 app.get('/cancel', (req, res) => {
-  const bookingId = String(req.query.bookingId || '').trim();
-
-  res.send(`<!DOCTYPE html>
-<html lang="mn">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Захиалга цуцлах</title>
-  <style>
-    body {
-      font-family: Arial, sans-serif;
-      background: #f7f3f8;
-      color: #241b2f;
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 24px;
-    }
-    .card {
-      width: 100%;
-      max-width: 480px;
-      background: #fff;
-      border: 1px solid #eadff0;
-      border-radius: 18px;
-      padding: 26px;
-      box-shadow: 0 18px 48px rgba(79,32,104,0.10);
-    }
-    h1 { margin: 0 0 10px; font-size: 28px; }
-    p { color: #6f6480; line-height: 1.6; }
-    label {
-      display: block;
-      margin-top: 14px;
-      margin-bottom: 8px;
-      font-size: 13px;
-      font-weight: 700;
-    }
-    input, button {
-      width: 100%;
-      padding: 12px 14px;
-      border-radius: 12px;
-      font: inherit;
-      box-sizing: border-box;
-    }
-    input {
-      border: 1px solid #d9cbe4;
-    }
-    button {
-      margin-top: 16px;
-      border: 0;
-      background: #7b2d8b;
-      color: #fff;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .result {
-      margin-top: 14px;
-      font-size: 14px;
-      font-weight: 700;
-    }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>Захиалга цуцлах</h1>
-    <p>Booking ID болон утас эсвэл и-мэйлээ оруулж цуцална уу.</p>
-
-    <label>Booking ID</label>
-    <input id="bookingId" value="${escapeHtml(bookingId)}" />
-
-    <label>Утас эсвэл И-мэйл</label>
-    <input id="verifier" placeholder="Утас эсвэл и-мэйл" />
-
-    <button onclick="cancelBooking()">Цуцлах</button>
-    <div class="result" id="result"></div>
-  </div>
-
-  <script>
-    async function cancelBooking() {
-      const bookingId = document.getElementById('bookingId').value.trim();
-      const verifier = document.getElementById('verifier').value.trim();
-      const result = document.getElementById('result');
-      result.textContent = '';
-
-      const r = await fetch('/cancel-booking', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bookingId, verifier })
-      });
-
-      const data = await r.json();
-      result.textContent = data.message || 'Алдаа гарлаа.';
-      result.style.color = r.ok ? '#23956f' : '#d64545';
-    }
-  </script>
-</body>
-</html>`);
+  res.redirect(302, BOOKING_URL);
 });
-
-app.post('/cancel-booking', async (req, res) => {
-  try {
-    const bookingId = String(req.body?.bookingId || '').trim();
-    const verifier = String(req.body?.verifier || '').trim();
-
-    if (!/^BK-[A-Z0-9-]{1,64}$/i.test(bookingId) || !verifier || verifier.length > 254) {
-      return res.status(400).json({
-        message: 'Booking ID болон утас эсвэл и-мэйл шаардлагатай.',
-      });
-    }
-
-    const result = await cancelBookingById(bookingId, verifier);
-
-    if (result.notFound) {
-      return res.status(404).json({ message: 'Захиалга олдсонгүй.' });
-    }
-
-    if (result.alreadyCancelled) {
-      return res.status(200).json({
-        message: 'Энэ захиалга өмнө нь цуцлагдсан байна.',
-      });
-    }
-
-    const emailResult = await sendCancellationEmail({
-      email: result.email,
-      bookingId,
-      customerName: result.customerName,
-    });
-
-    return res.json({
-      message: emailResult.ok
-        ? 'Захиалга амжилттай цуцлагдлаа.'
-        : 'Захиалга амжилттай цуцлагдлаа. Гэхдээ цуцлалтын и-мэйл илгээгдсэнгүй.',
-    });
-  } catch (e) {
-    console.error('Cancel booking error:', e.message);
-    return res.status(500).json({ message: 'Цуцлах үед алдаа гарлаа.' });
-  }
-});
-
-app.post('/broadcast', async (req, res) => {
-  const secret = req.get('authorization')?.replace(/^Bearer /, '') || req.body?.secret;
-  const message = req.body?.message;
-
-  if (!secretMatches(secret, ADMIN_SECRET)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-
-  if (typeof message !== 'string' || !message.trim() || message.length > 2000) {
-    return res.status(400).json({ error: 'Message is empty' });
-  }
-
-  if (subscribers.size === 0) {
-    return res.json({ sent: 0, message: 'No subscribers yet' });
-  }
-
-  const results = await broadcastToAll(String(message).trim());
-  const sent = results.filter((r) => !r.error).length;
-
-  return res.json({
-    sent,
-    total: subscribers.size,
-    results,
-  });
-});
-
-app.get('/stats', (req, res) => {
-  const secret = req.get('authorization')?.replace(/^Bearer /, '') || req.query.secret;
-
-  if (!secretMatches(secret, ADMIN_SECRET)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-
-  return res.json({ subscribers: subscribers.size });
+app.all(['/cancel-booking', '/stats', '/broadcast', '/info-admin', '/info-admin-save'], (req, res) => {
+  res.status(410).json({ code: 'LEGACY_SYSTEM_REMOVED', bookingUrl: BOOKING_URL });
 });
 
 app.get('/admin', (req, res) => {
-  res.send(`<!DOCTYPE html>
-<html lang="mn">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Broadcast</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: Arial, sans-serif;
-      background: #f7f3f8;
-      color: #241b2f;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 24px;
-    }
-    .card {
-      width: 100%;
-      max-width: 560px;
-      background: #fff;
-      border: 1px solid #eadff0;
-      border-radius: 18px;
-      box-shadow: 0 18px 48px rgba(79, 32, 104, 0.10);
-      padding: 28px;
-    }
-    .brand {
-      text-align: center;
-      margin-bottom: 22px;
-    }
-    .brand img {
-      width: 96px;
-      height: 96px;
-      object-fit: contain;
-      display: block;
-      margin: 0 auto;
-    }
-    .stats {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 14px 16px;
-      background: #6f3f89;
-      color: #fff;
-      border-radius: 14px;
-      margin-bottom: 18px;
-    }
-    .stats strong {
-      font-size: 26px;
-    }
-    label {
-      display: block;
-      margin: 12px 0 8px;
-      font-size: 13px;
-      font-weight: 700;
-    }
-    input, textarea, button {
-      width: 100%;
-      border-radius: 12px;
-      font: inherit;
-    }
-    input, textarea {
-      border: 1px solid #d9cbe4;
-      padding: 12px 14px;
-      background: #fff;
-    }
-    textarea {
-      min-height: 140px;
-      resize: vertical;
-    }
-    button {
-      border: 0;
-      padding: 13px 16px;
-      margin-top: 14px;
-      background: #7b2d8b;
-      color: #fff;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    button:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
-    }
-    .hidden {
-      display: none;
-    }
-    .note, .toast {
-      font-size: 13px;
-      color: #7d6c8e;
-      margin-top: 10px;
-    }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="brand">
-      <img src="/logo.png" alt="logo">
-    </div>
-
-    <div id="loginSection">
-      <label for="secretInput">Admin password</label>
-      <input id="secretInput" type="password" placeholder="Password оруулна уу">
-      <button onclick="doLogin()">Нэвтрэх</button>
-      <div class="toast" id="loginToast"></div>
-    </div>
-
-    <div id="broadcastSection" class="hidden">
-      <div class="stats">
-        <span>Нийт subscriber</span>
-        <strong id="subCount">0</strong>
-      </div>
-
-      <label for="msgInput">Broadcast message</label>
-      <textarea id="msgInput" placeholder="Илгээх мессежээ бичнэ үү"></textarea>
-      <button id="sendBtn" onclick="sendBroadcast()">Бүх subscriber-т илгээх</button>
-
-      <div class="note">Энэ нь одоогийн subscriber жагсаалт руу нэг дор илгээнэ.</div>
-      <div class="toast" id="broadcastToast"></div>
-    </div>
-  </div>
-
+  res.send(`<!doctype html><html lang="mn"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Soyol Messenger тохиргоо</title>
+  <style>body{font:16px system-ui;max-width:560px;margin:60px auto;padding:24px;color:#241b2f}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;font:inherit}button{background:#6b2180;color:white;border:0;border-radius:8px;cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+  <h1>Messenger цэс</h1><p>Get Started болон үндсэн цэсийг Meta дээр бүртгэж, хадгалагдсан эсэхийг шалгана.</p>
+  <label for="secret">Admin password</label><input id="secret" type="password" autocomplete="current-password">
+  <button id="check">Тохиргоо шалгах</button><button id="sync">Get Started / цэс шинэчлэх</button><pre id="result" role="status"></pre>
+  <p>Шинэ харилцан яриагаар Get Started-ийг шалгана. Meta App нь Live горимтой, pages_messaging эрхтэй байх шаардлагатай.</p>
   <script>
-    let secret = '';
+  async function run(sync){
+    const output=document.getElementById('result');
+    const buttons=[document.getElementById('check'),document.getElementById('sync')];
+    buttons.forEach(b=>b.disabled=true);output.textContent='Шалгаж байна…';
+    try{
+      const response=await fetch(sync?'/setup':'/messenger-status',{method:sync?'POST':'GET',headers:{Authorization:'Bearer '+document.getElementById('secret').value}});
+      const data=await response.json();output.textContent=JSON.stringify(data,null,2);
+    }catch(error){output.textContent='Сүлжээний алдаа. Дахин оролдоно уу.';}finally{buttons.forEach(b=>b.disabled=false);}
+  }
+  document.getElementById('check').onclick=()=>run(false);document.getElementById('sync').onclick=()=>run(true);
+  </script></html>`);
+});
 
-    async function doLogin() {
-      const input = document.getElementById('secretInput');
-      const toast = document.getElementById('loginToast');
-      secret = input.value.trim();
-      toast.textContent = '';
-
-      if (!secret) {
-        toast.textContent = 'Password оруулна уу.';
-        return;
-      }
-
-      const r = await fetch('/stats', { headers: { Authorization: 'Bearer ' + secret } });
-      const data = await r.json();
-
-      if (!r.ok) {
-        toast.textContent = data.error || 'Нэвтрэх үед алдаа гарлаа.';
-        return;
-      }
-
-      document.getElementById('subCount').textContent = data.subscribers || 0;
-      document.getElementById('loginSection').classList.add('hidden');
-      document.getElementById('broadcastSection').classList.remove('hidden');
-    }
-
-    async function sendBroadcast() {
-      const btn = document.getElementById('sendBtn');
-      const toast = document.getElementById('broadcastToast');
-      const message = document.getElementById('msgInput').value.trim();
-      toast.textContent = '';
-
-      if (!message) {
-        toast.textContent = 'Мессеж хоосон байна.';
-        return;
-      }
-
-      btn.disabled = true;
-
-      try {
-        const r = await fetch('/broadcast', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ secret, message })
-        });
-
-        const data = await r.json();
-
-        if (!r.ok) {
-          toast.textContent = data.error || 'Илгээх үед алдаа гарлаа.';
-        } else {
-          toast.textContent = String(data.sent) + ' subscriber руу амжилттай илгээлээ.';
-          document.getElementById('msgInput').value = '';
-        }
-      } catch (e) {
-        toast.textContent = 'Сүлжээний алдаа гарлаа.';
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    document.addEventListener('DOMContentLoaded', function () {
-      document.getElementById('secretInput').addEventListener('keydown', function (e) {
-        if (e.key === 'Enter') doLogin();
-      });
-    });
-  </script>
-</body>
-</html>`);
+function requireAdmin(req, res, next) {
+  if (!secretMatches(req.get('authorization')?.replace(/^Bearer /, ''), ADMIN_SECRET)) return res.status(401).json({ error: 'Unauthorized' });
+  next();
+}
+app.get('/messenger-status', requireAdmin, async (req, res) => {
+  try { res.json(await getMessengerStatus()); } catch (error) { res.status(502).json({ error: error.message }); }
 });
 
 // Re-register the menu with authenticated POST /setup.
-app.post('/setup', async (req, res) => {
-  if (!secretMatches(req.get('authorization')?.replace(/^Bearer /, '') || req.body?.secret, ADMIN_SECRET)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  await setupMessengerProfile();
-  res.json({ ok: true, message: 'Messenger menu updated.' });
+app.post('/setup', requireAdmin, async (req, res) => {
+  try { res.json(await setupMessengerProfile()); } catch (error) { res.status(502).json({ error: error.message }); }
 });
 
 app.get('/', (req, res) => {
@@ -1336,12 +764,6 @@ async function start() {
   const port = process.env.PORT || 10000;
   if (!ADMIN_SECRET) console.warn('Admin routes disabled: ADMIN_SECRET missing');
   if (!APP_SECRET) console.warn('Webhook disabled: APP_SECRET missing');
-  try {
-    await initializeSheets();
-    subscribers = await loadSubscribers();
-    console.log(`Loaded ${subscribers.size} subscribers`);
-  } catch (error) { console.error('Subscriber initialization failed:', error.message); }
-  await verifyMailer();
   const server = app.listen(port, () => console.log(`Server running on port ${port}`));
   if (TOKEN) setupMessengerProfile().catch((error) => console.error('Messenger menu setup failed:', error.message));
   return server;
@@ -1349,4 +771,4 @@ async function start() {
 
 if (require.main === module) start().catch((error) => { console.error('Startup failed:', error.message); process.exitCode = 1; });
 
-module.exports = { app, start, handleEvent, askGemini, sendMessage, setupMessengerProfile, conversations, processedEvents };
+module.exports = { app, start, handleEvent, askGemini, sendMessage, setupMessengerProfile, getMessengerStatus, conversations, processedEvents };

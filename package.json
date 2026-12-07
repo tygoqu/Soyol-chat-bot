@@ -7,11 +7,10 @@
     "check": "node --check index.js && node --check infoRoutes.js && node --check config.js && node --check security.js",
     "test": "node --test test/*.test.js"
   },
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "dependencies": {
-    "express": "^5.2.1",
-    "googleapis": "^191.0.0",
-    "nodemailer": "^10.6.4"
+    "express": "^5.2.1"
   }
 }
-
