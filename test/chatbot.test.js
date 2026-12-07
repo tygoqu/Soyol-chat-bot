@@ -5,7 +5,7 @@ Object.assign(process.env, { TOKEN: 'test-token', APP_SECRET: 'test-app-secret',
 delete process.env.BOOKING_URL;
 delete process.env.BASE_URL;
 
-const { app, handleEvent, askGemini, sendMessage, setupMessengerProfile, conversations } = require('../index');
+const { app, handleEvent, askGemini, sendMessage, setupMessengerProfile, getMessengerStatus, conversations } = require('../index');
 const { BOOKING_URL } = require('../config');
 const { buildInfoPage } = require('../infoRoutes');
 const { secretMatches, validSignature } = require('../security');
@@ -16,6 +16,7 @@ let graphFailure = false;
 let storedProfile = {};
 let tokenPageId = 'page-1';
 let dropMenu = false;
+let normalizedMenuResponse = false;
 let aiFailure = false;
 mock.method(global, 'fetch', async (url, options) => {
   if (String(url).includes('graph.facebook.com')) {
@@ -28,7 +29,12 @@ mock.method(global, 'fetch', async (url, options) => {
         if (!dropMenu || !body.persistent_menu) Object.assign(storedProfile, body);
         return Response.json({ result: 'success' });
       }
-      return Response.json({ data: [storedProfile] });
+      const profile = structuredClone(storedProfile);
+      if (normalizedMenuResponse && profile.persistent_menu) {
+        delete profile.persistent_menu[0].composer_input_disabled;
+        profile.persistent_menu[0].call_to_actions[1].url += '/';
+      }
+      return Response.json({ data: [profile] });
     }
     return Response.json({ message_id: 'sent' });
   }
@@ -166,9 +172,17 @@ test('setup rejects tokens for a different Page before changing its settings', a
 test('setup does not report success when Meta fails to retain the menu', async () => {
   storedProfile = {};
   dropMenu = true;
-  await assert.rejects(setupMessengerProfile(), /did not retain/);
+  await assert.rejects(setupMessengerProfile(), /profile verification failed/);
   dropMenu = false;
   await setupMessengerProfile();
+});
+
+test('Meta URL normalization and omitted default composer flag are accepted', async () => {
+  normalizedMenuResponse = true;
+  const status = await getMessengerStatus();
+  assert.equal(status.getStarted, true);
+  assert.equal(status.persistentMenu, true);
+  normalizedMenuResponse = false;
 });
 
 test('existing conversations can open the main menu by typing menu', async () => {

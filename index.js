@@ -586,6 +586,10 @@ const MENU_ACTIONS = [
 const profileUrl = `https://graph.facebook.com/${GRAPH_API_VERSION}/me/messenger_profile`;
 const graphHeaders = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` });
 
+function sameUrl(actual, expected) {
+  try { return new URL(actual).href === new URL(expected).href; } catch { return false; }
+}
+
 async function getMessengerStatus() {
   if (!TOKEN) throw new Error('Messenger TOKEN is not configured');
   const page = await requestJson(`https://graph.facebook.com/${GRAPH_API_VERSION}/me?fields=id,name`, { headers: graphHeaders() });
@@ -593,13 +597,14 @@ async function getMessengerStatus() {
   const profile = await requestJson(profileUrl + '?fields=get_started,persistent_menu', { headers: graphHeaders() });
   const data = Object.assign({}, ...(profile.data || []));
   const menu = data.persistent_menu?.find((item) => item.locale === 'default');
+  console.info('Messenger profile readback:', JSON.stringify({ get_started: data.get_started || null, persistent_menu: menu || null }));
   return {
     pageId: page.id,
     pageName: page.name,
     getStarted: data.get_started?.payload === 'GET_STARTED',
-    persistentMenu: !!menu && menu.composer_input_disabled === false && MENU_ACTIONS.every((expected, index) => {
+    persistentMenu: !!menu && menu.composer_input_disabled !== true && MENU_ACTIONS.every((expected, index) => {
       const actual = menu.call_to_actions?.[index];
-      return actual?.type === expected.type && actual?.title === expected.title && (expected.url ? actual.url === expected.url : actual.payload === expected.payload);
+      return actual?.type === expected.type && actual?.title === expected.title && (expected.url ? sameUrl(actual.url, expected.url) : actual.payload === expected.payload);
     }),
     bookingUrl: BOOKING_URL,
   };
@@ -612,9 +617,16 @@ async function setupMessengerProfile() {
   if (PAGE_ID && page.id !== PAGE_ID) throw new Error('TOKEN belongs to a different Page than PAGE_ID');
   await requestJson(profileUrl, { method: 'POST', headers: graphHeaders(), body: JSON.stringify({ get_started: { payload: 'GET_STARTED' } }) });
   await requestJson(profileUrl, { method: 'POST', headers: graphHeaders(), body: JSON.stringify({ persistent_menu: [{ locale: 'default', composer_input_disabled: false, call_to_actions: MENU_ACTIONS }] }) });
-  const status = await getMessengerStatus();
-  if (!status.getStarted || !status.persistentMenu) throw new Error('Meta did not retain Get Started or the persistent menu. Check Page permissions and app mode, then retry.');
-  return { ok: true, ...status };
+  let status;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    status = await getMessengerStatus();
+    if (status.getStarted && status.persistentMenu) {
+      console.info('Messenger menus verified: Get Started=true, persistent menu=true');
+      return { ok: true, ...status };
+    }
+    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+  }
+  throw new Error(`Meta profile verification failed: Get Started=${status.getStarted}, persistent menu=${status.persistentMenu}. Check Page permissions and app mode.`);
 }
 
 async function processEvent(event) {
