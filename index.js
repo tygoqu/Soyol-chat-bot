@@ -1,17 +1,29 @@
 const express = require('express');
 const path = require('path');
-const { google } = require('googleapis');
-const nodemailer = require('nodemailer');
+const { BOOKING_URL, BASE_URL } = require('./config');
+const { secretMatches, validSignature, escapeHtml, rateLimit } = require('./security');
+const { registerInfoRoutes } = require('./infoRoutes');
 
 const app = express();
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'no-referrer');
+  if (/^\/(admin|stats|broadcast|setup|info-admin|cancel)/.test(req.path)) res.set('Cache-Control', 'no-store');
+  next();
+});
+app.use(express.json({ limit: '64kb', verify: (req, res, buffer) => { req.rawBody = buffer; } }));
+app.use(express.urlencoded({ extended: false, limit: '16kb' }));
+const adminLimit = rateLimit();
+app.use(['/stats', '/broadcast', '/setup', '/info-admin', '/info-admin-save', '/cancel-booking'], adminLimit);
 
 const TOKEN = process.env.TOKEN || '';
 const VERIFY = process.env.VERIFY_TOKEN || '';
 const PAGE_ID = process.env.PAGE_ID || '';
-const ADMIN_SECRET = process.env.ADMIN_SECRET || 'soyol2024';
+const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
+const APP_SECRET = process.env.APP_SECRET || '';
+const GRAPH_API_VERSION = process.env.GRAPH_API_VERSION || 'v25.0';
 
 const SHEET_ID =
   process.env.SHEET_ID || '1-Dqv0Jj9BCKMZc2RXaT6VC0_xwiAmz9gje3vpMKf2Yo';
@@ -25,11 +37,6 @@ const GEMINI_URL = GEMINI_API_KEY
   ? `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`
   : '';
 
-const BOOKING_URL =
-  process.env.BOOKING_URL || 'https://soyol-chat-bot.onrender.com/booking';
-const BASE_URL =
-  process.env.BASE_URL || BOOKING_URL.replace(/\/booking\/?$/, '');
-
 const SMTP_HOST = process.env.SMTP_HOST || '';
 const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
 const SMTP_USER = process.env.SMTP_USER || '';
@@ -39,7 +46,7 @@ const SMTP_FROM = process.env.SMTP_FROM || SMTP_USER;
 // SMTP Timeout тохиргоог энд нэмж өгөв
 const mailer =
   SMTP_HOST && SMTP_USER && SMTP_PASS
-    ? nodemailer.createTransport({
+    ? require('nodemailer').createTransport({
         host: SMTP_HOST,
         port: SMTP_PORT,
         secure: SMTP_PORT === 465,
@@ -54,13 +61,16 @@ const mailer =
     : null;
 
 const conversations = new Map();
+const processedEvents = new Map();
+const senderTasks = new Map();
 let subscribers = new Set();
 
 const SYSTEM_PROMPT = `Та Soyol Spa Salon-ын AI туслах юм. Зөвхөн Монгол хэлээр хариулна. Хариулт богино, ойлгомжтой, 2-4 өгүүлбэртэй байна. Emoji бүү ашигла.
 
 Салоны тухай асуултад зөвхөн доорх мэдээлэлд тулгуурлан хариул.
 Хэрэв хэрэглэгч цаг захиалахыг хүсвэл энэ холбоосыг өг: ${BOOKING_URL}
-Хэрэв хэрэглэгч захиалга цуцлахыг хүсвэл энэ холбоосыг өг: ${BASE_URL}/cancel
+Хэрэв хэрэглэгч захиалга цуцлахыг хүсвэл BoringWork баталгаажуулах и-мэйл дэх захиалга удирдах холбоосыг ашиглахыг зөвлө. Хуучин захиалгад: ${BASE_URL}/cancel
+Цаг захиалах, цуцлах үйлдлийг чатаар хийсэн гэж хэзээ ч бүү хэл. Зөвхөн холбоосоор дамжуул.
 Хэрэв хэрэглэгч залгах эсвэл лавлахыг хүсвэл: 7059-9999, 9119-1215
 Хэрэв үнэ нь хүрээтэй бол доод үнийг хэлээд дэлгэрэнгүйг утсаар лавлахыг зөвлө.
 Хэрэв хэрэглэгч үс, хими, будаг асуувал эдгээрийг нэг ангилал гэж ойлго.
@@ -474,6 +484,7 @@ const DETAIL_CAROUSELS = {
 };
 
 function getSheets() {
+  const { google } = require('googleapis');
   const auth = new google.auth.GoogleAuth({
     keyFile: CREDENTIALS_PATH,
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
@@ -525,94 +536,9 @@ async function ensureSubscriberHeaders() {
   }
 }
 
-async function ensureBookingSheetStructure() {
-  const sheets = getSheets();
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId: SHEET_ID,
-    range: `${BOOKINGS_SHEET}!A:M`,
-  });
-
-  const rows = res.data.values || [];
-  const desiredHeaders = [
-    'booking_id',
-    'created_at',
-    'customer_name',
-    'phone',
-    'email',
-    'category_name',
-    'service_name',
-    'date',
-    'time',
-    'note',
-    'status',
-    'service_duration',
-    'service_price',
-  ];
-
-  if (rows.length === 0) {
-    await sheets.spreadsheets.values.update({
-      spreadsheetId: SHEET_ID,
-      range: `${BOOKINGS_SHEET}!A1:M1`,
-      valueInputOption: 'RAW',
-      requestBody: { values: [desiredHeaders] },
-    });
-    return;
-  }
-
-  const header = rows[0];
-  const isNew = header[4] === 'email';
-  const isOld = header[0] === 'booking_id' && header[4] === 'category_name';
-
-  if (isNew) return;
-
-  if (isOld) {
-    const migrated = rows.map((row, idx) => {
-      if (idx === 0) return desiredHeaders;
-
-      return [
-        row[0] || '',
-        row[1] || '',
-        row[2] || '',
-        row[3] || '',
-        '',
-        row[4] || '',
-        row[5] || '',
-        row[6] || '',
-        row[7] || '',
-        row[8] || '',
-        row[9] || '',
-        row[10] || '',
-        row[11] || '',
-      ];
-    });
-
-    await sheets.spreadsheets.values.clear({
-      spreadsheetId: SHEET_ID,
-      range: `${BOOKINGS_SHEET}!A:M`,
-    });
-
-    await sheets.spreadsheets.values.update({
-      spreadsheetId: SHEET_ID,
-      range: `${BOOKINGS_SHEET}!A1:M${migrated.length}`,
-      valueInputOption: 'RAW',
-      requestBody: { values: migrated },
-    });
-    return;
-  }
-
-  await sheets.spreadsheets.values.update({
-    spreadsheetId: SHEET_ID,
-    range: `${BOOKINGS_SHEET}!A1:M1`,
-    valueInputOption: 'RAW',
-    requestBody: { values: [desiredHeaders] },
-  });
-}
-
 async function initializeSheets() {
   await ensureSheetExists(SUBSCRIBERS_SHEET);
-  await ensureSheetExists(BOOKINGS_SHEET);
   await ensureSubscriberHeaders();
-  await ensureBookingSheetStructure();
 }
 
 async function loadSubscribers() {
@@ -649,73 +575,6 @@ async function addSubscriber(id) {
   } catch (e) {
     console.error('Failed to add subscriber:', e.message);
   }
-}
-
-async function getAllBookings() {
-  const sheets = getSheets();
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId: SHEET_ID,
-    range: `${BOOKINGS_SHEET}!A:M`,
-  });
-
-  const rows = res.data.values || [];
-  return rows
-    .filter((row) => row.some(Boolean))
-    .filter((row) => (row[0] || '').trim() !== 'booking_id')
-    .map((row) => ({
-      bookingId: row[0] || '',
-      createdAt: row[1] || '',
-      customerName: row[2] || '',
-      phone: row[3] || '',
-      email: row[4] || '',
-      categoryName: row[5] || '',
-      serviceName: row[6] || '',
-      date: row[7] || '',
-      time: row[8] || '',
-      note: row[9] || '',
-      status: row[10] || '',
-      serviceDuration: row[11] || '',
-      servicePrice: row[12] || '',
-    }));
-}
-
-async function getUnavailableTimes(date) {
-  const bookings = await getAllBookings();
-  return bookings
-    .filter((b) => b.date === date)
-    .filter((b) => String(b.status || '').toLowerCase() !== 'cancelled')
-    .map((b) => b.time)
-    .filter(Boolean);
-}
-
-async function addBooking(payload) {
-  const sheets = getSheets();
-  const bookingId = 'BK-' + Date.now().toString(36).toUpperCase();
-
-  await sheets.spreadsheets.values.append({
-    spreadsheetId: SHEET_ID,
-    range: `${BOOKINGS_SHEET}!A:M`,
-    valueInputOption: 'RAW',
-    requestBody: {
-      values: [[
-        bookingId,
-        new Date().toISOString(),
-        payload.customerName,
-        payload.phone,
-        payload.email || '',
-        payload.categoryName,
-        payload.serviceName,
-        payload.date,
-        payload.time,
-        payload.note || '',
-        'new',
-        payload.serviceDuration || '',
-        payload.servicePrice || '',
-      ]],
-    },
-  });
-
-  return bookingId;
 }
 
 async function cancelBookingById(bookingId, verifier) {
@@ -765,55 +624,6 @@ async function cancelBookingById(bookingId, verifier) {
   return { ok: true, email, customerName };
 }
 
-async function sendBookingConfirmationEmail(booking) {
-  if (!mailer || !booking.email) {
-    return { ok: false, reason: 'mailer_not_configured' };
-  }
-
-  try {
-    const cancelUrl = `${BASE_URL}/cancel?bookingId=${encodeURIComponent(booking.bookingId)}`;
-
-    const html = `
-      <div style="font-family:Arial,sans-serif;line-height:1.6;color:#222">
-        <h2 style="margin-bottom:8px;">Soyol Spa Salon</h2>
-        <p>Таны захиалга амжилттай бүртгэгдлээ.</p>
-
-        <table style="border-collapse:collapse;margin-top:12px;">
-          <tr><td style="padding:6px 12px 6px 0;"><strong>Booking ID:</strong></td><td>${booking.bookingId}</td></tr>
-          <tr><td style="padding:6px 12px 6px 0;"><strong>Нэр:</strong></td><td>${booking.customerName}</td></tr>
-          <tr><td style="padding:6px 12px 6px 0;"><strong>Үйлчилгээ:</strong></td><td>${booking.serviceName}</td></tr>
-          <tr><td style="padding:6px 12px 6px 0;"><strong>Ангилал:</strong></td><td>${booking.categoryName}</td></tr>
-          <tr><td style="padding:6px 12px 6px 0;"><strong>Огноо:</strong></td><td>${booking.date}</td></tr>
-          <tr><td style="padding:6px 12px 6px 0;"><strong>Цаг:</strong></td><td>${booking.time}</td></tr>
-          <tr><td style="padding:6px 12px 6px 0;"><strong>Үнэ:</strong></td><td>${booking.servicePrice || '-'}</td></tr>
-        </table>
-
-        <p style="margin-top:18px;">Захиалгаа цуцлах бол доорх холбоосыг ашиглана уу:</p>
-
-        <p>
-          <a href="${cancelUrl}" style="display:inline-block;padding:10px 16px;background:#7b2d8b;color:#fff;text-decoration:none;border-radius:8px;">
-            Захиалга цуцлах
-          </a>
-        </p>
-
-        <p style="margin-top:18px;">Холбоо барих: 7059-9999, 9119-1215</p>
-      </div>
-    `;
-
-    await mailer.sendMail({
-      from: SMTP_FROM,
-      to: booking.email,
-      subject: `Soyol Spa Salon - Захиалга баталгаажлаа (${booking.bookingId})`,
-      html,
-    });
-
-    return { ok: true };
-  } catch (e) {
-    console.error('Confirmation email failed:', e.message);
-    return { ok: false, reason: e.message };
-  }
-}
-
 async function sendCancellationEmail({ email, bookingId, customerName }) {
   if (!mailer || !email) {
     return { ok: false, reason: 'mailer_not_configured' };
@@ -823,8 +633,8 @@ async function sendCancellationEmail({ email, bookingId, customerName }) {
     const html = `
       <div style="font-family:Arial,sans-serif;line-height:1.6;color:#222">
         <h2 style="margin-bottom:8px;">Soyol Spa Salon</h2>
-        <p>${customerName || 'Хэрэглэгч'} таны захиалга цуцлагдлаа.</p>
-        <p><strong>Booking ID:</strong> ${bookingId}</p>
+        <p>${escapeHtml(customerName || 'Хэрэглэгч')} таны захиалга цуцлагдлаа.</p>
+        <p><strong>Booking ID:</strong> ${escapeHtml(bookingId)}</p>
         <p>Хэрэв алдаа гарсан бол 7059-9999, 9119-1215 дугаараар холбогдоно уу.</p>
       </div>
     `;
@@ -859,65 +669,46 @@ async function verifyMailer() {
 
 async function askGemini(userId, userMessage) {
   if (!GEMINI_API_KEY || !GEMINI_URL) return null;
-
+  const now = Date.now();
+  for (const [id, entry] of conversations) if (now - entry.updatedAt > 3600000) conversations.delete(id);
+  const history = conversations.get(userId)?.history || [];
+  // Keep complete user/model pairs; a failed request never adds an orphan user turn.
+  const contents = [...history.slice(-8), { role: 'user', parts: [{ text: userMessage.slice(0, 2000) }] }];
   try {
-    if (!conversations.has(userId)) {
-      conversations.set(userId, []);
-    }
-
-    const history = conversations.get(userId);
-    history.push({ role: 'user', parts: [{ text: userMessage }] });
-
-    if (history.length > 10) {
-      history.splice(0, history.length - 10);
-    }
-
-    const body = {
-      system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: history,
-      generationConfig: {
-        maxOutputTokens: 400,
-        temperature: 0.7,
-      },
-    };
-
-    const r = await fetch(GEMINI_URL, {
+    const data = await requestJson(GEMINI_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents,
+        generationConfig: { maxOutputTokens: 400, temperature: 0.4 },
+      }),
     });
-
-    const data = await r.json();
-    if (data.error) {
-      console.error('Gemini error:', data.error);
-      return null;
-    }
-
-    const aiText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!aiText) return null;
-
-    history.push({ role: 'model', parts: [{ text: aiText }] });
-    return aiText;
+    const text = data.candidates?.[0]?.content?.parts?.filter((part) => !part.thought && part.text).map((part) => part.text).join('')?.slice(0, 2000);
+    if (!text) return null;
+    if (!conversations.has(userId) && conversations.size >= 1000) conversations.delete(conversations.keys().next().value);
+    conversations.set(userId, { history: [...contents, { role: 'model', parts: [{ text }] }], updatedAt: now });
+    return text;
   } catch (e) {
-    console.error('Gemini fetch error:', e.message);
+    console.error('Gemini request failed:', e.message);
     return null;
   }
 }
 
-async function sendMessage(recipientId, messageBody) {
-  const r = await fetch(
-    `https://graph.facebook.com/v18.0/me/messages?access_token=${TOKEN}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        recipient: { id: recipientId },
-        message: messageBody,
-      }),
-    }
-  );
+async function requestJson(url, options = {}) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(10000) });
+  const data = await response.json();
+  if (!response.ok || data.error) throw new Error(`Upstream API failed (${response.status}, code ${data.error?.code || 'unknown'})`);
+  return data;
+}
 
-  return r.json();
+async function sendMessage(recipientId, messageBody) {
+  if (!TOKEN) throw new Error('Messenger TOKEN is not configured');
+  return requestJson(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify({ recipient: { id: recipientId }, message: messageBody }),
+  });
 }
 
 async function reply(id, text) {
@@ -940,47 +731,20 @@ async function broadcastToAll(message) {
 }
 
 async function sendMainMenu(id) {
-  let name = 'та';
-
-  try {
-    const r = await fetch(
-      `https://graph.facebook.com/${id}?fields=first_name&access_token=${TOKEN}`
-    );
-    const p = await r.json();
-    if (p.first_name) name = p.first_name;
-  } catch {}
-
-  const r = await fetch(
-    `https://graph.facebook.com/v18.0/me/messages?access_token=${TOKEN}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        recipient: { id },
-        message: {
-          attachment: {
-            type: 'template',
-            payload: {
-              template_type: 'button',
-              text: `Сайн байна уу ${name}. Soyol Spa Salon-д тавтай морил. Та үйлчилгээ, үнэ, цаг захиалгын талаар асууж болно.`,
-              buttons: [
-                { type: 'postback', title: 'Үйлчилгээ', payload: 'SERVICE' },
-                {
-                  type: 'web_url',
-                  title: 'Цаг захиалах',
-                  url: BOOKING_URL,
-                  webview_height_ratio: 'full',
-                },
-                { type: 'postback', title: 'Холбоо барих', payload: 'CONTACT' },
-              ],
-            },
-          },
-        },
-      }),
-    }
-  );
-
-  console.log('mainMenu:', await r.json());
+  return sendMessage(id, {
+    attachment: {
+      type: 'template',
+      payload: {
+        template_type: 'button',
+        text: 'Сайн байна уу. Soyol Spa Salon-д тавтай морил. Та үйлчилгээ, үнэ, цаг захиалгын талаар асууж болно.',
+        buttons: [
+          { type: 'postback', title: 'Үйлчилгээ', payload: 'SERVICE' },
+          { type: 'web_url', title: 'Цаг захиалах', url: BOOKING_URL, webview_height_ratio: 'full' },
+          { type: 'postback', title: 'Холбоо барих', payload: 'CONTACT' },
+        ],
+      },
+    },
+  });
 }
 
 async function sendContactMenu(id) {
@@ -1045,81 +809,98 @@ async function sendGenericBookingCarousel(id, items) {
 }
 
 async function setupMessengerProfile() {
-  if (!TOKEN) {
-    console.log('Messenger profile setup skipped: TOKEN missing');
-    return;
-  }
-
-  const url = `https://graph.facebook.com/v25.0/me/messenger_profile?access_token=${TOKEN}`;
-
-  // Step 1: Delete existing profile fields to force a fresh registration
-  try {
-    const delRes = await fetch(url, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fields: ['get_started', 'persistent_menu'] }),
-    });
-    const delData = await delRes.json();
-    console.log('Messenger profile DELETE:', JSON.stringify(delData));
-  } catch (e) {
-    console.error('Messenger profile DELETE failed:', e.message);
-  }
-
-  // Step 2: Re-set get_started and persistent_menu
-  try {
-    const body = {
-      get_started: {
-        payload: 'GET_STARTED',
+  if (!TOKEN) throw new Error('Messenger TOKEN is not configured');
+  const body = {
+    get_started: {
+      payload: 'GET_STARTED',
+    },
+    persistent_menu: [
+      {
+        locale: 'default',
+        composer_input_disabled: false,
+        call_to_actions: [
+          {
+            type: 'postback',
+            title: 'Үйлчилгээ',
+            payload: 'SERVICE',
+          },
+          {
+            type: 'web_url',
+            title: 'Цаг захиалах',
+            url: BOOKING_URL,
+            webview_height_ratio: 'full',
+          },
+          {
+            type: 'postback',
+            title: 'Холбоо барих',
+            payload: 'CONTACT',
+          },
+        ],
       },
-      persistent_menu: [
-        {
-          locale: 'default',
-          composer_input_disabled: false,
-          call_to_actions: [
-            {
-              type: 'postback',
-              title: 'Үйлчилгээ',
-              payload: 'SERVICE',
-            },
-            {
-              type: 'web_url',
-              title: 'Цаг захиалах',
-              url: BOOKING_URL,
-              webview_height_ratio: 'full',
-            },
-            {
-              type: 'postback',
-              title: 'Холбоо барих',
-              payload: 'CONTACT',
-            },
-          ],
-        },
-      ],
-    };
+    ],
+  };
 
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+  return requestJson(`https://graph.facebook.com/${GRAPH_API_VERSION}/me/messenger_profile`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify(body),
+  });
+}
 
-    const data = await r.json();
-    console.log('Messenger profile POST:', JSON.stringify(data));
+async function processEvent(event) {
+  const id = event.sender?.id;
+  const payload = event.postback?.payload || event.message?.quick_reply?.payload;
+  const text = typeof event.message?.text === 'string' ? event.message.text.trim() : '';
+  if (typeof id !== 'string' || event.message?.is_echo || id === PAGE_ID || (!payload && !text && !event.message?.attachments)) return;
+  if (PAGE_ID && event.recipient?.id !== PAGE_ID) return;
 
-    if (data.result === 'success') {
-      console.log('✅ Persistent menu & Get Started button registered successfully.');
-    } else {
-      console.error('❌ Messenger profile setup returned unexpected result:', JSON.stringify(data));
-    }
-  } catch (e) {
-    console.error('Messenger profile POST failed:', e.message);
+  if (!subscribers.has(id)) {
+    subscribers.add(id);
+    await addSubscriber(id);
+  }
+
+  if (payload === 'GET_STARTED' || payload === 'MAIN_MENU') return sendMainMenu(id);
+  if (payload === 'SERVICE') return sendServiceCarousel(id);
+  if (payload === 'CONTACT') return sendContactMenu(id);
+  if (Object.hasOwn(DETAIL_CAROUSELS, payload)) return sendGenericBookingCarousel(id, DETAIL_CAROUSELS[payload]);
+  if (!text) return sendMainMenu(id);
+  if (/цуц[а-яөүё]*|cancel/i.test(text)) return reply(id, `BoringWork-оос ирсэн баталгаажуулах и-мэйл дэх захиалга удирдах холбоосоор цуцална уу. Хуучин захиалгад: ${BASE_URL}/cancel. Лавлах: 7059-9999, 9119-1215.`);
+  if (/захиал|цаг\s*(авах|авъя|авя|авмаар|авий|байна|захиалах)|\bbook(?:ing)?\b/i.test(text)) return reply(id, `Цаг захиалах: ${BOOKING_URL}`);
+  if (/^(үйлчилгээ|service|menu|цэс)$/i.test(text)) return sendServiceCarousel(id);
+  if (/^(холбоо барих|contact|утас|хаяг)$/i.test(text)) return reply(id, 'Хаяг: 3, 4-р хороолол, Ачлал их дэлгүүрийн замын эсрэг талд Soyol Spa Salon. Утас: 7059-9999, 9119-1215. Даваа-Баасан 09:00-21:00, Бямба-Ням 10:00-21:00.');
+  const answer = await askGemini(id, text);
+  if (answer) return reply(id, answer);
+  return sendMainMenu(id);
+}
+
+async function handleEvent(event) {
+  const id = event.sender?.id;
+  if (!id || event.message?.is_echo || (!event.postback && !event.message)) return;
+  const mid = event.message?.mid || event.postback?.mid;
+  const key = mid ? `${id}:${mid}` : null;
+  const now = Date.now();
+  for (const [key, value] of processedEvents) if (value.expires <= now) processedEvents.delete(key);
+  if (key && processedEvents.has(key)) return processedEvents.get(key).task;
+  if (senderTasks.size >= 500) throw new Error('Webhook queue is full');
+  const previous = senderTasks.get(id) || Promise.resolve();
+  const task = previous.catch(() => {}).then(() => processEvent(event));
+  senderTasks.set(id, task);
+  if (key) {
+    if (processedEvents.size >= 10000) processedEvents.delete(processedEvents.keys().next().value);
+    processedEvents.set(key, { task, expires: now + 86400000 });
+  }
+  try { await task; } catch (error) {
+    if (key) processedEvents.delete(key);
+    throw error;
+  } finally {
+    if (senderTasks.get(id) === task) senderTasks.delete(id);
   }
 }
 
 app.get('/webhook', (req, res) => {
   if (
-    req.query['hub.mode'] === 'subscribe' &&
-    req.query['hub.verify_token'] === VERIFY
+    VERIFY && req.query['hub.mode'] === 'subscribe' &&
+    secretMatches(req.query['hub.verify_token'], VERIFY) && typeof req.query['hub.challenge'] === 'string'
   ) {
     return res.send(req.query['hub.challenge']);
   }
@@ -1127,164 +908,37 @@ app.get('/webhook', (req, res) => {
 });
 
 app.post('/webhook', async (req, res) => {
-  try {
-    const body = req.body;
-    if (body.object !== 'page') return res.sendStatus(404);
-
-    for (const entry of body.entry || []) {
-      for (const event of entry.messaging || []) {
-        const id = event.sender?.id;
-        if (!id) continue;
-
-        if (!subscribers.has(id)) {
-          subscribers.add(id);
-          await addSubscriber(id);
-          console.log(`New subscriber: ${id} | Total: ${subscribers.size}`);
-        }
-
-        const payload = event.postback?.payload;
-
-        if (payload === 'GET_STARTED' || payload === 'MAIN_MENU') {
-          await sendMainMenu(id);
-        } else if (payload === 'SERVICE') {
-          await sendServiceCarousel(id);
-        } else if (payload === 'CONTACT') {
-          await sendContactMenu(id);
-        } else if (DETAIL_CAROUSELS[payload]) {
-          await sendGenericBookingCarousel(id, DETAIL_CAROUSELS[payload]);
-        } else if (event.message?.text) {
-          const userText = event.message.text.trim();
-          const aiReply = await askGemini(id, userText);
-
-          if (aiReply) {
-            await reply(id, aiReply);
-          } else {
-            await sendMainMenu(id);
-          }
-        }
+  if (!APP_SECRET) return res.status(503).json({ error: 'Webhook verification is not configured' });
+  if (!validSignature(req.rawBody, req.get('x-hub-signature-256'), APP_SECRET)) return res.sendStatus(403);
+  if (req.body?.object !== 'page') return res.sendStatus(404);
+  if (!Array.isArray(req.body.entry) || req.body.entry.some((entry) => !entry || !Array.isArray(entry.messaging))) return res.sendStatus(400);
+  let failed = false;
+  for (const entry of req.body.entry) {
+    for (const event of entry.messaging) {
+      if (!event || typeof event !== 'object') continue;
+      try { await handleEvent(event); } catch (error) {
+        failed = true;
+        console.error('Webhook event failed:', error.message);
       }
     }
-
-    return res.sendStatus(200);
-  } catch (err) {
-    console.error('Webhook error:', err);
-    return res.sendStatus(500);
   }
+  return res.sendStatus(failed ? 500 : 200);
 });
 
-app.get('/booking', (req, res) => {
-  res.sendFile(path.join(__dirname, 'booking.html'));
+app.get(['/booking', '/booking.html'], (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.redirect(302, BOOKING_URL);
 });
+
+// Old clients must reload onto BoringWork rather than create a second set of appointments.
+app.all(['/booking-submit', '/booking-unavailable'], (req, res) => {
+  res.status(410).json({ code: 'BOOKING_MOVED', error: 'Цаг захиалга BoringWork руу шилжсэн.', bookingUrl: BOOKING_URL });
+});
+
+registerInfoRoutes(app, ADMIN_SECRET);
 
 app.get('/logo.png', (req, res) => {
   res.sendFile(path.join(__dirname, 'logo.png'));
-});
-
-app.get('/booking-unavailable', async (req, res) => {
-  try {
-    const date = String(req.query.date || '').trim();
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      return res.status(400).json({ error: 'Invalid date format' });
-    }
-
-    const unavailable = await getUnavailableTimes(date);
-    return res.json({ unavailable });
-  } catch (e) {
-    console.error('Failed to get unavailable times:', e.message);
-    return res.status(500).json({ error: 'Failed to load unavailable times' });
-  }
-});
-
-app.post('/booking-submit', async (req, res) => {
-  try {
-    const payload = {
-      categoryKey: String(req.body.categoryKey || '').trim(),
-      categoryName: String(req.body.categoryName || '').trim(),
-      serviceName: String(req.body.serviceName || '').trim(),
-      serviceDuration: String(req.body.serviceDuration || '').trim(),
-      servicePrice: String(req.body.servicePrice || '').trim(),
-      date: String(req.body.date || '').trim(),
-      time: String(req.body.time || '').trim(),
-      customerName: String(req.body.customerName || '').trim(),
-      phone: String(req.body.phone || '').trim(),
-      email: String(req.body.email || '').trim(),
-      note: String(req.body.note || '').trim(),
-    };
-
-    if (
-      !payload.categoryName ||
-      !payload.serviceName ||
-      !payload.date ||
-      !payload.time ||
-      !payload.customerName ||
-      !payload.phone ||
-      !payload.email
-    ) {
-      return res.status(400).json({ error: 'Missing required booking fields' });
-    }
-
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(payload.date)) {
-      return res.status(400).json({ error: 'Invalid date format' });
-    }
-
-    if (!/^\d{2}:\d{2}$/.test(payload.time)) {
-      return res.status(400).json({ error: 'Invalid time format' });
-    }
-
-    if (payload.phone.replace(/\D/g, '').length < 8) {
-      return res.status(400).json({ error: 'Утасны дугаар буруу байна.' });
-    }
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.email)) {
-      return res.status(400).json({ error: 'И-мэйл буруу байна.' });
-    }
-
-    const unavailable = await getUnavailableTimes(payload.date);
-    if (unavailable.includes(payload.time)) {
-      return res.status(409).json({
-        error: 'Энэ цаг аль хэдийн захиалагдсан байна. Өөр цаг сонгоно уу.',
-        code: 'SLOT_TAKEN',
-      });
-    }
-
-    const bookingId = await addBooking(payload);
-
-    let emailSent = false;
-    let warning = '';
-
-    try {
-      const emailResult = await sendBookingConfirmationEmail({
-        bookingId,
-        customerName: payload.customerName,
-        email: payload.email,
-        phone: payload.phone,
-        categoryName: payload.categoryName,
-        serviceName: payload.serviceName,
-        date: payload.date,
-        time: payload.time,
-        servicePrice: payload.servicePrice,
-      });
-
-      emailSent = !!emailResult?.ok;
-      if (!emailSent) {
-        warning = 'Захиалга хадгалагдсан боловч баталгаажуулах и-мэйл илгээгдсэнгүй.';
-      }
-    } catch (mailErr) {
-      console.error('Booking email failed:', mailErr.message);
-      warning = 'Захиалга хадгалагдсан боловч баталгаажуулах и-мэйл илгээгдсэнгүй.';
-    }
-
-    return res.json({
-      ok: true,
-      bookingId,
-      emailSent,
-      warning,
-    });
-  } catch (e) {
-    console.error('Failed to save booking:', e.message);
-    return res.status(500).json({ error: 'Failed to save booking' });
-  }
 });
 
 app.get('/cancel', (req, res) => {
@@ -1356,7 +1010,7 @@ app.get('/cancel', (req, res) => {
     <p>Booking ID болон утас эсвэл и-мэйлээ оруулж цуцална уу.</p>
 
     <label>Booking ID</label>
-    <input id="bookingId" value="${bookingId}" />
+    <input id="bookingId" value="${escapeHtml(bookingId)}" />
 
     <label>Утас эсвэл И-мэйл</label>
     <input id="verifier" placeholder="Утас эсвэл и-мэйл" />
@@ -1389,10 +1043,10 @@ app.get('/cancel', (req, res) => {
 
 app.post('/cancel-booking', async (req, res) => {
   try {
-    const bookingId = String(req.body.bookingId || '').trim();
-    const verifier = String(req.body.verifier || '').trim();
+    const bookingId = String(req.body?.bookingId || '').trim();
+    const verifier = String(req.body?.verifier || '').trim();
 
-    if (!bookingId || !verifier) {
+    if (!/^BK-[A-Z0-9-]{1,64}$/i.test(bookingId) || !verifier || verifier.length > 254) {
       return res.status(400).json({
         message: 'Booking ID болон утас эсвэл и-мэйл шаардлагатай.',
       });
@@ -1428,14 +1082,14 @@ app.post('/cancel-booking', async (req, res) => {
 });
 
 app.post('/broadcast', async (req, res) => {
-  const secret = req.body.secret;
-  const message = req.body.message;
+  const secret = req.get('authorization')?.replace(/^Bearer /, '') || req.body?.secret;
+  const message = req.body?.message;
 
-  if (secret !== ADMIN_SECRET) {
+  if (!secretMatches(secret, ADMIN_SECRET)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
-  if (!message || !String(message).trim()) {
+  if (typeof message !== 'string' || !message.trim() || message.length > 2000) {
     return res.status(400).json({ error: 'Message is empty' });
   }
 
@@ -1454,9 +1108,9 @@ app.post('/broadcast', async (req, res) => {
 });
 
 app.get('/stats', (req, res) => {
-  const secret = req.query.secret;
+  const secret = req.get('authorization')?.replace(/^Bearer /, '') || req.query.secret;
 
-  if (secret !== ADMIN_SECRET) {
+  if (!secretMatches(secret, ADMIN_SECRET)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
@@ -1600,7 +1254,7 @@ app.get('/admin', (req, res) => {
         return;
       }
 
-      const r = await fetch('/stats?secret=' + encodeURIComponent(secret));
+      const r = await fetch('/stats', { headers: { Authorization: 'Bearer ' + secret } });
       const data = await r.json();
 
       if (!r.ok) {
@@ -1658,33 +1312,41 @@ app.get('/admin', (req, res) => {
 </html>`);
 });
 
-// Manual trigger: visit /setup?secret=YOUR_ADMIN_SECRET to re-register the menu
-app.get('/setup', async (req, res) => {
-  if (req.query.secret !== ADMIN_SECRET) {
+// Re-register the menu with authenticated POST /setup.
+app.post('/setup', async (req, res) => {
+  if (!secretMatches(req.get('authorization')?.replace(/^Bearer /, '') || req.body?.secret, ADMIN_SECRET)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   await setupMessengerProfile();
-  res.json({ ok: true, message: 'Setup triggered — check Render logs for result.' });
+  res.json({ ok: true, message: 'Messenger menu updated.' });
 });
 
 app.get('/', (req, res) => {
   res.send('Bot is running');
 });
 
-const PORT = process.env.PORT || 10000;
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  console.error('Request failed:', error.type || error.name);
+  const status = error.status === 413 ? 413 : error instanceof SyntaxError ? 400 : 500;
+  res.status(status).json({ error: status === 400 ? 'Invalid request body' : status === 413 ? 'Request too large' : 'Request failed' });
+});
 
-app.listen(PORT, async () => {
+async function start() {
+  const port = process.env.PORT || 10000;
+  if (!ADMIN_SECRET) console.warn('Admin routes disabled: ADMIN_SECRET missing');
+  if (!APP_SECRET) console.warn('Webhook disabled: APP_SECRET missing');
   try {
     await initializeSheets();
     subscribers = await loadSubscribers();
-    console.log(`Loaded ${subscribers.size} subscribers from Google Sheets`);
-  } catch (e) {
-    console.error('Startup error:', e.message);
-  }
-
+    console.log(`Loaded ${subscribers.size} subscribers`);
+  } catch (error) { console.error('Subscriber initialization failed:', error.message); }
   await verifyMailer();
-  await setupMessengerProfile();
+  const server = app.listen(port, () => console.log(`Server running on port ${port}`));
+  if (TOKEN) setupMessengerProfile().catch((error) => console.error('Messenger menu setup failed:', error.message));
+  return server;
+}
 
-  console.log(`Server running on port ${PORT}`);
-  if (PAGE_ID) console.log(`Page ID: ${PAGE_ID}`);
-});
+if (require.main === module) start().catch((error) => { console.error('Startup failed:', error.message); process.exitCode = 1; });
+
+module.exports = { app, start, handleEvent, askGemini, sendMessage, setupMessengerProfile, conversations, processedEvents };

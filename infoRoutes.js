@@ -1,11 +1,21 @@
-const path = require('path');
-const { google } = require('googleapis');
+const { BOOKING_URL } = require('./config');
+const { secretMatches, escapeHtml } = require('./security');
 
-const SHEET_ID = '1-Dqv0Jj9BCKMZc2RXaT6VC0_xwiAmz9gje3vpMKf2Yo';
-const INFO_SHEET = 'Sheet3';
-const CREDENTIALS_PATH = '/etc/secrets/credentials.json';
+const SHEET_ID = process.env.SHEET_ID || '1-Dqv0Jj9BCKMZc2RXaT6VC0_xwiAmz9gje3vpMKf2Yo';
+const INFO_SHEET = process.env.INFO_SHEET || 'Sheet3';
+const CREDENTIALS_PATH = process.env.GOOGLE_APPLICATION_CREDENTIALS || '/etc/secrets/credentials.json';
+const DEFAULT_INFO = {
+  hero_title: 'Манай салонд тавтай морил',
+  hero_text: 'Арьс арчилгаа, үсчин, хумс, сормуус, хөмсөг болон бусад үйлчилгээг нэг дороос авах боломжтой.',
+  address: '3, 4-р хороолол, Ачлал их дэлгүүрийн замын эсрэг талд',
+  phone: '7059-9999, 9119-1215',
+  hours: 'Даваа-Баасан 09:00-21:00 | Бямба-Ням 10:00-21:00',
+  services: 'Гоо сайхан,Бариа,Хумс,Сормуус,Үсчин,Персинг,Laser эмчилгээ,Хими,Будаг,Үсний эмчилгээ',
+};
+let cachedInfo = { data: DEFAULT_INFO, expires: 0 };
 
 function getSheets() {
+  const { google } = require('googleapis');
   const auth = new google.auth.GoogleAuth({
     keyFile: CREDENTIALS_PATH,
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
@@ -73,12 +83,12 @@ async function getInfoData() {
   });
 
   const rows = res.data.values || [];
-  const data = {};
+  const data = { ...DEFAULT_INFO };
 
   for (let i = 1; i < rows.length; i++) {
     const key = rows[i][0] || '';
     const value = rows[i][1] || '';
-    if (key) data[key] = value;
+    if (Object.hasOwn(DEFAULT_INFO, key) || ['facebook', 'instagram', 'announcement'].includes(key)) data[key] = value;
   }
 
   return data;
@@ -108,13 +118,7 @@ async function saveInfoData(payload) {
   });
 }
 
-function esc(v) {
-  return String(v || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+const esc = escapeHtml;
 
 function buildInfoPage(info) {
   const announcement = info.announcement
@@ -779,7 +783,7 @@ body {
       </svg>
       <span>Мэдээлэл</span>
     </a>
-    <a class="nav-btn nav-btn-fill" href="/booking">
+    <a class="nav-btn nav-btn-fill" href="${esc(BOOKING_URL)}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
         <rect x="3" y="5" width="18" height="16" rx="3"/>
         <path d="M16 3v4M8 3v4M3 10h18"/>
@@ -805,7 +809,7 @@ body {
       <p>${esc(info.hero_text)}</p>
 
       <div class="hero-actions">
-        <a class="btn btn-primary" href="/booking">
+        <a class="btn btn-primary" href="${esc(BOOKING_URL)}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="5" width="18" height="16" rx="3"/>
             <path d="M16 3v4M8 3v4M3 10h18"/>
@@ -926,7 +930,7 @@ body {
   <div class="cta-section glass-card" data-reveal>
     <h2>Өөртөө цаг гаргаарай</h2>
     <p>Салон дээр ирэх цагаа онлайнаар хурдан захиалаад, өөрт тохирох үйлчилгээгээ сонгоорой.</p>
-    <a class="cta-btn" href="/booking">
+    <a class="cta-btn" href="${esc(BOOKING_URL)}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
         <rect x="3" y="5" width="18" height="16" rx="3"/>
         <path d="M16 3v4M8 3v4M3 10h18"/>
@@ -957,22 +961,23 @@ revealItems.forEach((item) => observer.observe(item));
 
 function registerInfoRoutes(app, adminSecret) {
   app.get('/info', async (req, res) => {
-    try {
-      await ensureDefaultInfoData();
-      const info = await getInfoData();
-      res.send(buildInfoPage(info));
-    } catch (e) {
-      console.error('Info page error:', e.message);
-      res.status(500).send('Info page error');
+    if (cachedInfo.expires < Date.now()) {
+      try {
+        cachedInfo = { data: await getInfoData(), expires: Date.now() + 60000 };
+      } catch (e) {
+        console.error('Info sheet unavailable; serving last known details');
+        cachedInfo.expires = Date.now() + 60000;
+      }
     }
+    res.send(buildInfoPage(cachedInfo.data));
   });
 
   app.get('/info-admin', async (req, res) => {
     try {
-      const secret = String(req.query.secret || '');
+      const secret = req.get('authorization')?.replace(/^Bearer /, '') || String(req.query.secret || '');
 
-      if (secret !== adminSecret) {
-        return res.send(`<!DOCTYPE html>
+      if (!secretMatches(secret, adminSecret)) {
+        return res.status(401).send(`<!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
@@ -1086,10 +1091,16 @@ button:hover{background:#8e2fb5;transform:translateY(-1px)}
 
   app.post('/info-admin-save', async (req, res) => {
     try {
-      const secret = String(req.query.secret || '');
-      if (secret !== adminSecret) return res.status(401).send('Unauthorized');
+      const secret = req.get('authorization')?.replace(/^Bearer /, '') || String(req.query.secret || '');
+      if (!secretMatches(secret, adminSecret)) return res.status(401).send('Unauthorized');
 
-      await saveInfoData(req.body || {});
+      const payload = req.body || {};
+      if (Object.values(payload).some((value) => typeof value !== 'string' || value.length > 5000)) {
+        return res.status(400).send('Invalid info fields');
+      }
+      await ensureDefaultInfoData();
+      await saveInfoData(payload);
+      cachedInfo.expires = 0;
       return res.redirect('/info-admin?secret=' + encodeURIComponent(adminSecret));
     } catch (e) {
       console.error('Info save error:', e.message);
@@ -1098,4 +1109,5 @@ button:hover{background:#8e2fb5;transform:translateY(-1px)}
   });
 }
 
-module.exports = { registerInfoRoutes };
+module.exports = { registerInfoRoutes, buildInfoPage };
+

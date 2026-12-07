@@ -3,11 +3,15 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "check": "node --check index.js && node --check infoRoutes.js && node --check config.js && node --check security.js",
+    "test": "node --test test/*.test.js"
   },
+  "engines": { "node": ">=22" },
   "dependencies": {
     "express": "^5.2.1",
     "googleapis": "^140.0.0",
     "nodemailer": "^6.9.9"
   }
 }
+

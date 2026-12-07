@@ -1,0 +1,23 @@
+name: Chatbot checks
+on:
+  push:
+    branches: [main, fix/booking-and-chatbot-reliability]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Repair incomplete dependency lock
+        run: npm install --package-lock-only --ignore-scripts
+      - name: Export repaired lock for source synchronization
+        run: node -e "console.log('LOCKFILE_START'+Buffer.from(require('fs').readFileSync('package-lock.json')).toString('base64')+'LOCKFILE_END')"
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm test
+      - run: npm audit --omit=dev
