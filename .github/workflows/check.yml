@@ -14,10 +14,14 @@ jobs:
         with:
           node-version: 24
       - name: Repair incomplete dependency lock
-        run: npm install --package-lock-only --ignore-scripts
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          npm audit fix --package-lock-only --ignore-scripts
       - name: Export repaired lock for source synchronization
         run: node -e "console.log('LOCKFILE_START'+Buffer.from(require('fs').readFileSync('package-lock.json')).toString('base64')+'LOCKFILE_END')"
       - run: npm ci --ignore-scripts
+      - name: Check Google Sheets and SMTP SDK compatibility
+        run: node -e "const {google}=require('googleapis'); const auth=new google.auth.GoogleAuth({scopes:['https://www.googleapis.com/auth/spreadsheets']}); google.sheets({version:'v4',auth}); require('nodemailer').createTransport({host:'localhost',port:587});"
       - run: npm run check
       - run: npm test
       - run: npm audit --omit=dev
